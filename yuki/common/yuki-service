@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+: "${YUKI_PYTHONBIN:?Source /cvmfs/sw.escape.eu/yuki/latest/setup.sh first}"
+YUKIDIR="${YUKIDIR:-$HOME/.Yuki}"
+RABBIT_DIR="$YUKIDIR/RabbitMQ"
+RUN_DIR="$YUKIDIR/run"
+LOG_DIR="$YUKIDIR/logs"
+YUKI_PID_FILE="$RUN_DIR/yuki.pid"
+RABBIT_OWNED_FILE="$RUN_DIR/rabbitmq-owned"
+RABBIT_PORT_FILE="$RUN_DIR/rabbitmq.port"
+YUKI_PORT_FILE="$RUN_DIR/yuki.port"
+AUTO_PORTS_FILE="$RUN_DIR/auto-ports"
+YUKI_LOG="$LOG_DIR/yuki.log"
+RABBIT_LOG="$LOG_DIR/rabbitmq-startup.log"
+START_TIMEOUT="${YUKI_START_TIMEOUT:-60}"
+
+export YUKIDIR
+export RABBITMQ_NODE_IP_ADDRESS=127.0.0.1
+export RABBITMQ_ALLOW_INPUT_NON_SENSITIVE_DATA=1
+export RABBITMQ_CONFIG_FILE="$RABBIT_DIR/rabbitmq.conf"
+export RABBITMQ_MNESIA_BASE="$RABBIT_DIR/mnesia"
+export RABBITMQ_LOG_BASE="$RABBIT_DIR/log"
+export RABBITMQ_PID_FILE="$RABBIT_DIR/rabbitmq.pid"
+export RABBITMQ_ENABLED_PLUGINS_FILE="$RABBIT_DIR/enabled_plugins"
+CONFIGURED_NODENAME="${RABBITMQ_NODENAME:-}"
+
+usage() {
+  echo "Usage: yuki-service {start|restart} [--auto-ports] | {status|logs|stop}" >&2
+}
+
+prepare_dirs() {
+  mkdir -p \
+    "$RABBITMQ_MNESIA_BASE" "$RABBITMQ_LOG_BASE" \
+    "$YUKIDIR/Storage" "$YUKIDIR/Workflows" "$RUN_DIR" "$LOG_DIR"
+  chmod 700 "$YUKIDIR" "$RABBIT_DIR" "$RUN_DIR" 2>/dev/null || true
+  if ! grep -q '^deprecated_features\.permit\.transient_nonexcl_queues[[:space:]]*=' \
+      "$RABBITMQ_CONFIG_FILE" 2>/dev/null; then
+    printf '%s\n' \
+      'deprecated_features.permit.transient_nonexcl_queues = true' \
+      >> "$RABBITMQ_CONFIG_FILE"
+  fi
+}
+
+port_open() {
+  [[ "$1" != 0 ]] || return 1
+  "$YUKI_PYTHONBIN" - "$1" <<'PY'
+import socket
+import sys
+
+try:
+    with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.5):
+        pass
+except OSError:
+    raise SystemExit(1)
+PY
+}
+
+wait_for_port() {
+  local port="$1" label="$2" ready="$3" pid="$4" elapsed=0
+  while ! port_open "$port" || ! "$ready"; do
+    pid_running "$pid" || return 1
+    if (( elapsed >= START_TIMEOUT )); then
+      echo "ERROR: $label did not become ready on port $port after ${START_TIMEOUT}s." >&2
+      return 1
+    fi
+    sleep 1
+    ((elapsed += 1))
+  done
+}
+
+read_port() {
+  local port
+  [[ -r "$1" ]] || return 1
+  IFS= read -r port < "$1" || return 1
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || return 1
+  printf '%s\n' "$port"
+}
+
+load_ports() {
+  if [[ -f "$AUTO_PORTS_FILE" ]]; then
+    YUKI_PORT="$(read_port "$YUKI_PORT_FILE" || printf 0)"
+    RABBITMQ_PORT="$(read_port "$RABBIT_PORT_FILE" || printf 0)"
+    local instance
+    instance="$(cd "$RUN_DIR" && pwd -P | sha256sum)"
+    RABBITMQ_NODENAME="${CONFIGURED_NODENAME:-yuki_rabbit_${instance:0:16}@localhost}"
+  else
+    YUKI_PORT=3315
+    RABBITMQ_PORT=5672
+    RABBITMQ_NODENAME="${CONFIGURED_NODENAME:-yuki_rabbit@localhost}"
+  fi
+  export RABBITMQ_NODENAME
+}
+
+candidate_ports() {
+  "$YUKI_PYTHONBIN" - <<'PY'
+import socket
+
+with socket.socket() as amqp, socket.socket() as distribution:
+    for listener in (amqp, distribution):
+        listener.bind(("127.0.0.1", 0))
+    print(amqp.getsockname()[1], distribution.getsockname()[1])
+PY
+}
+
+read_yuki_pid() {
+  [[ -r "$YUKI_PID_FILE" ]] || return 1
+  local pid
+  pid="$(cat "$YUKI_PID_FILE")"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+pid_running() {
+  local state
+  state="$(ps -o stat= -p "$1")" || return 1
+  [[ -n "$state" && "$state" != *Z* ]]
+}
+
+yuki_running() {
+  local pid
+  pid="$(read_yuki_pid)" || return 1
+  pid_running "$pid"
+}
+
+rabbitmq_owned() {
+  [[ -f "$RABBIT_OWNED_FILE" && -r "$RABBITMQ_PID_FILE" ]] || return 1
+  local pid owner node_pid
+  pid="$(cat "$RABBITMQ_PID_FILE")"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  owner="$(ps -o uid= -p "$pid")" || return 1
+  [[ "${owner//[[:space:]]/}" == "$EUID" ]] || return 1
+  node_pid="$("$ROOT/bin/rabbitmqctl" -q -n "$RABBITMQ_NODENAME" \
+    -t 5 eval 'os:getpid().' 2>/dev/null)" || return 1
+  [[ "$node_pid" == "\"$pid\"" ]]
+}
+
+launch_rabbitmq() {
+  echo "Starting RabbitMQ on port $RABBITMQ_PORT..."
+  export RABBITMQ_NODE_PORT="$RABBITMQ_PORT"
+  : > "$RABBIT_LOG"
+  rm -f "$RABBITMQ_PID_FILE"
+  # RabbitMQ writes its PID file in foreground mode, including under nohup.
+  nohup "$ROOT/bin/rabbitmq-server" >> "$RABBIT_LOG" 2>&1 < /dev/null 9>&- &
+  local launcher_pid=$!
+  : > "$RABBIT_OWNED_FILE"
+  if ! wait_for_port "$RABBITMQ_PORT" RabbitMQ rabbitmq_owned "$launcher_pid"; then
+    echo "ERROR: could not verify the RabbitMQ node started by yuki-service." >&2
+    tail -n 80 "$RABBIT_LOG" >&2 || true
+    if rabbitmq_owned; then
+      stop_rabbitmq || true
+    else
+      kill -TERM "$launcher_pid" 2>/dev/null || true
+      rm -f "$RABBIT_OWNED_FILE"
+    fi
+    return 1
+  fi
+  echo "RabbitMQ is ready."
+}
+
+start_rabbitmq() {
+  if rabbitmq_owned; then
+    port_open "$RABBITMQ_PORT" || {
+      echo "ERROR: Yuki's RabbitMQ is running without its expected listener." >&2
+      return 1
+    }
+    echo "Yuki's RabbitMQ is already running on port $RABBITMQ_PORT."
+    return
+  fi
+  if [[ ! -f "$AUTO_PORTS_FILE" ]]; then
+    if port_open "$RABBITMQ_PORT"; then
+      echo "ERROR: port $RABBITMQ_PORT is occupied by a broker or service outside this Yuki instance." >&2
+      return 1
+    fi
+    launch_rabbitmq
+    return
+  fi
+
+  local picked attempt
+  for attempt in 1 2 3; do
+    picked="$(candidate_ports)" || return 1
+    read -r RABBITMQ_PORT RABBITMQ_DIST_PORT <<< "$picked"
+    export RABBITMQ_DIST_PORT
+    if port_open "$RABBITMQ_PORT" || port_open "$RABBITMQ_DIST_PORT"; then
+      continue
+    fi
+    printf '%s\n' "$RABBITMQ_PORT" > "$RABBIT_PORT_FILE"
+    if launch_rabbitmq; then
+      return
+    fi
+    # Another process can claim a candidate between selection and bind.
+    if ! port_open "$RABBITMQ_PORT" && ! port_open "$RABBITMQ_DIST_PORT"; then
+      break
+    fi
+    echo "A RabbitMQ port was taken during startup (attempt $attempt)." >&2
+  done
+  return 1
+}
+
+wait_for_yuki() {
+  local pid="$1" elapsed=0
+  while pid_running "$pid" && (( elapsed < START_TIMEOUT )); do
+    if [[ -f "$AUTO_PORTS_FILE" ]]; then
+      YUKI_PORT="$(read_port "$YUKI_PORT_FILE" || printf 0)"
+    fi
+    if port_open "$YUKI_PORT"; then
+      return 0
+    fi
+    sleep 1
+    ((elapsed += 1))
+  done
+  return 1
+}
+
+start_yuki() {
+  if yuki_running; then
+    echo "Yuki is already running (PID $(read_yuki_pid))."
+    if [[ "$YUKI_PORT" != 0 ]]; then
+      echo "Yuki URL: http://127.0.0.1:$YUKI_PORT"
+    fi
+    return
+  fi
+  rm -f "$YUKI_PID_FILE"
+  if [[ -f "$AUTO_PORTS_FILE" ]]; then
+    YUKI_PORT=0
+    rm -f "$YUKI_PORT_FILE"
+    export YUKI_HTTP_PORT=0 YUKI_HTTP_HOST=127.0.0.1
+    export YUKI_HTTP_PORT_FILE="$YUKI_PORT_FILE"
+  else
+    export YUKI_HTTP_PORT="$YUKI_PORT" YUKI_HTTP_HOST=0.0.0.0
+    unset YUKI_HTTP_PORT_FILE
+  fi
+  export CELERY_BROKER_URL="amqp://127.0.0.1:$RABBITMQ_PORT"
+  if port_open "$YUKI_PORT"; then
+    echo "ERROR: port $YUKI_PORT is already in use by another process." >&2
+    return 1
+  fi
+
+  echo "Starting Yuki..."
+  if command -v setsid >/dev/null 2>&1; then
+    nohup setsid "$ROOT/bin/yuki" server start >> "$YUKI_LOG" 2>&1 < /dev/null 9>&- &
+  else
+    nohup "$ROOT/bin/yuki" server start >> "$YUKI_LOG" 2>&1 < /dev/null 9>&- &
+  fi
+  local pid=$!
+  printf '%s\n' "$pid" > "$YUKI_PID_FILE"
+
+  if ! wait_for_yuki "$pid"; then
+    echo "Yuki startup log:" >&2
+    tail -n 120 "$YUKI_LOG" >&2 || true
+    stop_yuki || true
+    return 1
+  fi
+  if ! pid_running "$pid"; then
+    echo "ERROR: Yuki exited during startup. Log: $YUKI_LOG" >&2
+    tail -n 120 "$YUKI_LOG" >&2 || true
+    rm -f "$YUKI_PID_FILE"
+    return 1
+  fi
+  echo "Yuki is ready on port $YUKI_PORT (PID $pid)."
+  echo "Yuki URL: http://127.0.0.1:$YUKI_PORT"
+}
+
+stop_yuki() {
+  local pid
+  if ! pid="$(read_yuki_pid)" || ! pid_running "$pid"; then
+    rm -f "$YUKI_PID_FILE" "$YUKI_PORT_FILE"
+    echo "Yuki is not running."
+    return
+  fi
+
+  echo "Stopping Yuki (PID $pid)..."
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  local elapsed=0
+  while pid_running "$pid" && (( elapsed < 20 )); do
+    sleep 1
+    ((elapsed += 1))
+  done
+  if pid_running "$pid"; then
+    echo "Yuki did not stop cleanly; sending SIGKILL." >&2
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$YUKI_PID_FILE" "$YUKI_PORT_FILE"
+}
+
+stop_rabbitmq() {
+  if [[ ! -e "$RABBIT_OWNED_FILE" ]]; then
+    echo "RabbitMQ was not started by yuki-service; leaving it running."
+    return
+  fi
+  if ! rabbitmq_owned; then
+    if port_open "$RABBITMQ_PORT"; then
+      echo "ERROR: refusing to stop an unverified RabbitMQ on port $RABBITMQ_PORT." >&2
+      return 1
+    fi
+    rm -f "$RABBIT_OWNED_FILE" "$RABBIT_PORT_FILE"
+    return
+  fi
+  local pid
+  pid="$(cat "$RABBITMQ_PID_FILE")"
+  echo "Stopping RabbitMQ..."
+  "$ROOT/bin/rabbitmqctl" -n "$RABBITMQ_NODENAME" shutdown \
+    >> "$RABBIT_LOG" 2>&1 || true
+  local elapsed=0
+  while pid_running "$pid" && (( elapsed < 20 )); do
+    sleep 1
+    ((elapsed += 1))
+  done
+  if pid_running "$pid"; then
+    echo "ERROR: RabbitMQ is still running (PID $pid)." >&2
+    echo "See $RABBIT_LOG and $RABBITMQ_LOG_BASE for details." >&2
+    return 1
+  fi
+  rm -f "$RABBIT_OWNED_FILE" "$RABBIT_PORT_FILE"
+}
+
+require_auto_ports() {
+  if ! "$YUKI_PYTHONBIN" -c 'from Yuki.server_main import HTTP_PORT_FILE_ENV' \
+      >/dev/null 2>&1; then
+    echo "ERROR: --auto-ports requires a Yuki release with dynamic HTTP ports." >&2
+    return 1
+  fi
+}
+
+service_start() {
+  local want_auto="$1"
+  if yuki_running || rabbitmq_owned; then
+    if [[ "$want_auto" == true && ! -f "$AUTO_PORTS_FILE" ]]; then
+      echo "ERROR: this instance uses fixed ports; run restart --auto-ports to change modes." >&2
+      return 1
+    fi
+  elif [[ "$want_auto" == true ]]; then
+    : > "$AUTO_PORTS_FILE"
+  else
+    rm -f "$AUTO_PORTS_FILE" "$RABBIT_PORT_FILE" "$YUKI_PORT_FILE"
+  fi
+  load_ports
+  start_rabbitmq
+  if ! start_yuki; then
+    stop_rabbitmq || true
+    return 1
+  fi
+  echo "Logs: $YUKI_LOG"
+}
+
+service_status() {
+  local failed=0
+  if rabbitmq_owned && port_open "$RABBITMQ_PORT"; then
+    echo "RabbitMQ: running (port $RABBITMQ_PORT)"
+  elif port_open "$RABBITMQ_PORT"; then
+    echo "RabbitMQ: port $RABBITMQ_PORT occupied by an unverified service"
+    failed=1
+  else
+    echo "RabbitMQ: stopped"
+    failed=1
+  fi
+  if yuki_running && port_open "$YUKI_PORT"; then
+    echo "Yuki:     running (PID $(read_yuki_pid), port $YUKI_PORT)"
+    echo "Yuki URL: http://127.0.0.1:$YUKI_PORT"
+  else
+    echo "Yuki:     stopped"
+    failed=1
+  fi
+  return "$failed"
+}
+
+service_logs() {
+  echo "==> $YUKI_LOG <=="
+  tail -n "${YUKI_LOG_LINES:-200}" "$YUKI_LOG" 2>/dev/null || true
+  echo
+  echo "==> $RABBIT_LOG <=="
+  tail -n "${YUKI_LOG_LINES:-200}" "$RABBIT_LOG" 2>/dev/null || true
+  local rabbit_log
+  for rabbit_log in "$RABBITMQ_LOG_BASE"/*.log; do
+    [[ -e "$rabbit_log" ]] || continue
+    echo
+    echo "==> $rabbit_log <=="
+    tail -n "${YUKI_LOG_LINES:-200}" "$rabbit_log" 2>/dev/null || true
+  done
+}
+
+service_stop() {
+  stop_yuki
+  stop_rabbitmq
+}
+
+action="${1:-}"
+auto=false
+case "$action" in
+  start|restart)
+    if [[ "${2:-}" == --auto-ports && $# == 2 ]]; then
+      auto=true
+    elif (( $# != 1 )); then
+      usage; exit 2
+    fi
+    ;;
+  status|logs|stop)
+    if (( $# != 1 )); then usage; exit 2; fi
+    ;;
+  *) usage; exit 2 ;;
+esac
+
+case "$action" in
+  start|stop|restart)
+    (umask 077; mkdir -p "$RUN_DIR")
+    exec 9>"$RUN_DIR/service.lock"
+    flock -x 9
+    ;;
+esac
+prepare_dirs
+load_ports
+case "$action" in
+  start)
+    if [[ "$auto" == true ]]; then require_auto_ports; fi
+    service_start "$auto"
+    ;;
+  status) service_status ;;
+  logs) service_logs ;;
+  stop) service_stop ;;
+  restart)
+    if [[ -f "$AUTO_PORTS_FILE" ]]; then auto=true; fi
+    if [[ "$auto" == true ]]; then require_auto_ports; fi
+    service_stop
+    service_start "$auto"
+    ;;
+esac
