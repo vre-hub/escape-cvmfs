@@ -1,0 +1,13 @@
+# Nested catalogs for sw.escape.eu.
+# The updater copies this file to /cvmfs/sw.escape.eu/.cvmfsdirtab.
+# Each release directory gets its own catalog.
+# Keep every catalog between 10k and 200k entries.
+/atlasopenmagic/*
+/celebi/*
+/pi/*
+/reana/*
+/rucio/*
+/rucio-jupyterlab/*
+/yuki/*
+# RabbitMQ in Yuki is large. It gets its own catalog.
+/yuki/*/lib/rabbitmq
