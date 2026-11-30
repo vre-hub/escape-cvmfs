@@ -90,6 +90,24 @@ then starts Yuki Flask and Celery. When port 5672 is occupied, the wrapper
 only reuses RabbitMQ if the recorded PID, local UID and node identity match.
 Stop brokers from older releases with their original wrapper before upgrading.
 
+To let the launcher choose ports for both services, use a Yuki release that
+supports dynamic HTTP ports and run:
+
+```bash
+yuki-service start --auto-ports
+yuki-service status
+```
+
+Auto mode binds Yuki and RabbitMQ to `127.0.0.1`. The startup message and
+`status` show the API URL. After a restart, check that URL again because
+ports may change. `restart` keeps the current mode, and `restart --auto-ports`
+switches a fixed-port instance to auto mode. Auto mode uses its own RabbitMQ
+node and queue storage. Let pending tasks finish before switching modes.
+
+For a remote client, forward the selected HTTP port over SSH and point
+Celebi to the local end of the tunnel. Loopback listeners on a shared host
+remain reachable by other local users unless the network is isolated.
+
 Use a dedicated host or an isolated runtime. Local users can reach RabbitMQ's
 loopback listener and the packaged Yuki API on port 3315 has no authentication.
 Restrict access to port 3315 to trusted clients.
