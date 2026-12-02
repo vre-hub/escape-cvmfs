@@ -1,18 +1,38 @@
 name: Build atlasopenmagic-mcp Tarball
 
 on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'mcp/atlasopenmagic-mcp/release.env'
   workflow_dispatch:
     inputs:
       mcp_version:
         description: 'atlasopenmagic-mcp version from PyPI'
-        required: true
-        default: '0.1.0'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
 
 jobs:
   build-tarball:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pin.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Read the pinned version
+        id: pin
+        env:
+          INPUT_VERSION: ${{ inputs.mcp_version }}
+        run: |
+          version="$INPUT_VERSION"
+          [[ -n "$version" ]] || version="$(sed -n 's/^VERSION=\(.*\)$/\1/p' mcp/atlasopenmagic-mcp/release.env | head -1)"
+          [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || {
+            echo "::error::no valid version in mcp/atlasopenmagic-mcp/release.env"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v5
         with:
@@ -20,7 +40,7 @@ jobs:
 
       - name: Build tarball
         run: |
-          VERSION="${{ github.event.inputs.mcp_version }}"
+          VERSION="${{ steps.pin.outputs.version }}"
 
           mkdir -p staging/lib/python3.11/site-packages
           pip install --target staging/lib/python3.11/site-packages "atlasopenmagic-mcp==${VERSION}"
@@ -35,3 +55,18 @@ jobs:
         with:
           name: atlasopenmagic-mcp
           path: atlasopenmagic-mcp-*.tar.gz
+
+  release:
+    needs: build-tarball
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_release.yaml
+    with:
+      package: atlasopenmagic-mcp
+      id: ${{ needs.build-tarball.outputs.version }}
+      artifact: atlasopenmagic-mcp
+      prefix: atlasopenmagic-mcp-
+      kind: version

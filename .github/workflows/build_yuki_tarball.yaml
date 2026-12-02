@@ -1,21 +1,39 @@
 name: Build Yuki Tarball
 
+# A push that changes yuki/release.env builds the pinned Yuki and Celebi
+# commits and publishes a GitHub Release named yuki-<first 12 characters of
+# the Yuki SHA>. A pull request builds the tarball to test it. It creates no
+# release. A manual run can build other commits. It also creates a release.
+
 on:
+  pull_request:
+    paths:
+      - 'yuki/**'
+  push:
+    branches: [main]
+    paths:
+      - yuki/release.env
   workflow_dispatch:
     inputs:
       yuki_ref:
-        description: Full Yuki commit SHA to build
-        required: true
+        description: Full Yuki commit SHA to build (empty uses yuki/release.env)
+        required: false
+        default: ''
       celebi_ref:
-        description: Full Celebi commit SHA to bundle
-        required: true
+        description: Full Celebi commit SHA to bundle (empty uses yuki/release.env)
+        required: false
+        default: ''
       rabbitmq_version:
-        description: Optional conda-forge RabbitMQ version (empty uses the pinned default)
+        description: conda-forge RabbitMQ version (empty uses release.env, then the pinned default)
         required: false
         default: ''
 
 permissions:
   contents: read
+
+concurrency:
+  group: build-yuki
+  cancel-in-progress: false
 
 jobs:
   build-tarball:
@@ -25,6 +43,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      ref12: ${{ steps.source.outputs.yuki_ref12 }}
     steps:
       - name: Install EL9 build tools
         run: |
@@ -34,26 +54,42 @@ jobs:
       - name: Checkout packaging repository
         uses: actions/checkout@v4
 
-      - name: Validate source revisions
+      - name: Read the source revisions
+        id: source
         env:
-          YUKI_REF: ${{ inputs.yuki_ref }}
-          CELEBI_REF: ${{ inputs.celebi_ref }}
+          INPUT_YUKI_REF: ${{ inputs.yuki_ref }}
+          INPUT_CELEBI_REF: ${{ inputs.celebi_ref }}
+          INPUT_RABBITMQ: ${{ inputs.rabbitmq_version }}
         run: |
-          [[ "$YUKI_REF" =~ ^[0-9a-fA-F]{40}$ ]]
-          [[ "$CELEBI_REF" =~ ^[0-9a-fA-F]{40}$ ]]
+          pin() { sed -n "s/^$1=\\(.*\\)$/\\1/p" yuki/release.env | head -1; }
+          yuki_ref="${INPUT_YUKI_REF:-$(pin SOURCE_REF)}"
+          celebi_ref="${INPUT_CELEBI_REF:-$(pin CELEBI_REF)}"
+          rabbitmq="${INPUT_RABBITMQ:-$(pin RABBITMQ_VERSION)}"
+          [[ "$yuki_ref" =~ ^[0-9a-fA-F]{40}$ ]] || {
+            echo "::error::no valid 40-character Yuki commit SHA"; exit 1; }
+          [[ "$celebi_ref" =~ ^[0-9a-fA-F]{40}$ ]] || {
+            echo "::error::no valid 40-character Celebi commit SHA"; exit 1; }
+          [[ -z "$rabbitmq" || "$rabbitmq" =~ ^[0-9][0-9A-Za-z._-]*$ ]] || {
+            echo "::error::invalid RabbitMQ version"; exit 1; }
+          {
+            echo "yuki_ref=$yuki_ref"
+            echo "yuki_ref12=${yuki_ref:0:12}"
+            echo "celebi_ref=$celebi_ref"
+            echo "rabbitmq=$rabbitmq"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout Yuki
         uses: actions/checkout@v4
         with:
           repository: CelebiProjects/Yuki
-          ref: ${{ inputs.yuki_ref }}
+          ref: ${{ steps.source.outputs.yuki_ref }}
           path: source-yuki
 
       - name: Checkout Celebi
         uses: actions/checkout@v4
         with:
           repository: CelebiProjects/Celebi
-          ref: ${{ inputs.celebi_ref }}
+          ref: ${{ steps.source.outputs.celebi_ref }}
           path: source-celebi
 
       - name: Install Miniforge build environment
@@ -74,7 +110,7 @@ jobs:
           PYTHON_BIN: python
           CONDA_BIN: conda
           CONDA_PACK_BIN: conda-pack
-          RABBITMQ_VERSION: ${{ inputs.rabbitmq_version }}
+          RABBITMQ_VERSION: ${{ steps.source.outputs.rabbitmq }}
         run: |
           export YUKI_SOURCE_DIR="$GITHUB_WORKSPACE/source-yuki"
           export CELEBI_SOURCE_DIR="$GITHUB_WORKSPACE/source-celebi"
@@ -90,3 +126,18 @@ jobs:
             yuki/yuki-*.tar.gz
             yuki/yuki-*.tar.gz.sha256
           if-no-files-found: error
+
+  release:
+    needs: build-tarball
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_release.yaml
+    with:
+      package: yuki
+      id: ${{ needs.build-tarball.outputs.ref12 }}
+      artifact: yuki
+      prefix: yuki-
+      kind: commit

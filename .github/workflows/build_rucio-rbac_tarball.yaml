@@ -1,21 +1,24 @@
 name: Build Rucio RBAC Clients Tarball
 
 # Builds rucio-rbac/ : a CVMFS copy of the container image hdemule/rucio-clients-rbac:<sha12>.
-# The commit of the fork is pinned in rucio-rbac/make_tarball.sh (FORK_SHA), never a branch.
-# Deploy: see rucio-rbac/README.md (rucio-rbac/utils/rucio-rbac-cvmfs-updater.sh).
+# The commit of the fork is pinned in rucio-rbac/release.env (SOURCE_REF), never a branch.
+# Deploy: see sync/README.md. The older updater still works (rucio-rbac/README.md).
 
 on:
-  push:
-    branches: [ main ]
+  pull_request:
     paths:
       - 'rucio-rbac/**'
       - 'rucio/make_tarball.sh'
       - 'rucio/common/**'
       - '.github/workflows/build_rucio-rbac_tarball.yaml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'rucio-rbac/release.env'
   workflow_dispatch:
     inputs:
       fork_sha:
-        description: 'Full commit (40 characters) of hdemule/rucio to build. Empty = the commit in rucio-rbac/make_tarball.sh'
+        description: 'Full commit (40 characters) of hdemule/rucio to build. Empty = SOURCE_REF in rucio-rbac/release.env'
         required: false
         default: ''
 
@@ -25,10 +28,23 @@ permissions:
 jobs:
   build-tarball:
     runs-on: ubuntu-latest
+    outputs:
+      ref12: ${{ steps.pin.outputs.ref12 }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Read the pinned commit
+        id: pin
+        env:
+          FORK_SHA_INPUT: ${{ inputs.fork_sha }}
+        run: |
+          ref="$FORK_SHA_INPUT"
+          [[ -n "$ref" ]] || ref="$(sed -n 's/^SOURCE_REF=\(.*\)$/\1/p' rucio-rbac/release.env | head -1)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no valid 40-character commit in rucio-rbac/release.env"; exit 1; }
+          echo "ref12=${ref:0:12}" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
         run: |
@@ -70,3 +86,18 @@ jobs:
             rucio-rbac/rucio-clients-*.tar.gz
             rucio-rbac/rucio-clients-*.tar.gz.sha256
           if-no-files-found: error
+
+  release:
+    needs: build-tarball
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_release.yaml
+    with:
+      package: rucio-rbac
+      id: ${{ needs.build-tarball.outputs.ref12 }}
+      artifact: rucio-clients-rbac
+      prefix: rucio-clients-
+      kind: commit

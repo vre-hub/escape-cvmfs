@@ -3,6 +3,7 @@
 # Each release directory gets its own catalog.
 # Keep every catalog between 10k and 200k entries.
 /atlasopenmagic/*
+/mcp/*/*
 /celebi/*
 /pi/*
 /reana/*
