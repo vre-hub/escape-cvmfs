@@ -22,16 +22,27 @@ installed packages. For local release builds, use EL9 x86_64 and Python 3.11.
 
 ## Deploy
 
-On the CVMFS publisher, deploy the GitHub Actions artifact:
+Git controls what goes to CVMFS. See [`../sync/README.md`](../sync/README.md).
+
+1. Change `SOURCE_REF` in `celebi/release.env` to the Celebi commit. Open a
+   pull request and merge it.
+2. The merge builds the tarball and creates the GitHub Release
+   `celebi-<first 12 characters of the commit>`.
+3. The publisher node publishes the release under its own label. It does not
+   move `latest`.
+4. To make the release the default, set `LATEST_REF` in `celebi/latest.env` in a
+   second pull request.
+
+To deploy by hand, run `./sync/cvmfs-sync.sh celebi` on the publisher node.
+
+The older method still works. It deploys a GitHub Actions artifact:
 
 ```bash
-TOKEN="$GITHUB_TOKEN" ./utils/celebi-cvmfs-updater.sh --set-latest <ARTIFACT_ID>
+TOKEN="$GITHUB_TOKEN" ./utils/celebi-cvmfs-updater.sh <ARTIFACT_ID>
 ```
 
-The artifact must contain the tarball and its matching `.sha256` file.
-This checksum verifies integrity within the artifact. Use `--force` to
-replace an existing release label and `--set-latest` to move the default
-symlink. Omit `--set-latest` when publishing a release without promoting it.
+Use `--force` to replace an existing release label and `--set-latest` to move
+the default symlink.
 
 ## Use
 

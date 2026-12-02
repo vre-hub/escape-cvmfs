@@ -1,0 +1,13 @@
+[Unit]
+Description=Reconcile sw.escape.eu with the release pins in git
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Edit the user and the path to match the publisher node.
+User=cvswescapeu
+ExecStart=/home/cvswescapeu/escape-cvmfs/sync/cvmfs-sync.sh
+# GH_TOKEN for the gh command. Optional: CVMFS_SYNC_ISSUES=true.
+EnvironmentFile=-/etc/cvmfs-sync.env
+# No sandboxing options on purpose. cvmfs_server uses sudo for some steps.

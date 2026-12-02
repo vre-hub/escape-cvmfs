@@ -1,0 +1,94 @@
+name: Release
+
+# Reusable workflow. Each package workflow calls it after a successful build.
+# It attests the tarball and creates the GitHub Release <package>-<id>.
+#
+# The CVMFS publisher node trusts this file as the only signer of releases
+# (see sync/cvmfs-sync.sh). Change it with the same care as the node scripts.
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: Release name. The tag is <package>-<id>.
+        required: true
+        type: string
+      id:
+        description: The first 12 characters of the commit, or the version.
+        required: true
+        type: string
+      artifact:
+        description: Name of the artifact that holds the tarball and its .sha256 file.
+        required: true
+        type: string
+      prefix:
+        description: Tarball name prefix. The tarball is <prefix><label>.tar.gz.
+        required: true
+        type: string
+      kind:
+        description: "'version' when the label is the version, 'commit' when it ends with the commit."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: dist
+
+      - name: Check the tarball
+        env:
+          PACKAGE: ${{ inputs.package }}
+          ID: ${{ inputs.id }}
+          PREFIX: ${{ inputs.prefix }}
+          KIND: ${{ inputs.kind }}
+        run: |
+          shopt -s nullglob
+          [[ "$PACKAGE" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::invalid package"; exit 1; }
+          [[ "$ID" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "::error::invalid id"; exit 1; }
+          files=(dist/"$PREFIX"*.tar.gz)
+          [[ ${#files[@]} -eq 1 ]] || { echo "::error::expected one tarball named ${PREFIX}*.tar.gz"; exit 1; }
+          # Some build workflows ship no checksum file. Create it here. When the
+          # build made one, check it.
+          name="$(basename "${files[0]}")"
+          if [[ -f "dist/$name.sha256" ]]; then
+            (cd dist && sha256sum --check --strict "$name.sha256")
+          else
+            (cd dist && sha256sum "$name" > "$name.sha256")
+          fi
+          label="$(basename "${files[0]}")"; label="${label#"$PREFIX"}"; label="${label%.tar.gz}"
+          if [[ "$KIND" == version ]]; then
+            [[ "$label" == "$ID" ]] || { echo "::error::the tarball version '$label' is not the pinned version '$ID'"; exit 1; }
+          else
+            [[ "$label" == *-"$ID" ]] || { echo "::error::the tarball label '$label' does not end with the commit '$ID'"; exit 1; }
+          fi
+
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.package }}-${{ inputs.id }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG exists. Delete it before you build it again."
+            exit 1
+          fi
+          gh release create "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes "Tarball for CVMFS. The CVMFS publisher node verifies the build attestation before it publishes."

@@ -31,7 +31,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 FORK_REPO="${FORK_REPO:-https://github.com/hdemule/rucio.git}"
 # Full commit of the fork. The image tag is its first 12 characters.
-FORK_SHA="${FORK_SHA:-7273054bfdc4bf7f1062b36673695ba169aeb38f}"
+# The default is SOURCE_REF in rucio-rbac/release.env.
+FORK_SHA="${FORK_SHA:-$(sed -n 's/^SOURCE_REF=\(.*\)$/\1/p' "$SCRIPT_DIR/release.env" | head -1)}"
 [[ "$FORK_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: FORK_SHA must be a full commit (40 hexadecimal characters), not a branch or a tag" >&2; exit 1; }
 SHORT="${FORK_SHA:0:12}"
 # Same version string as in the image (build argument PACKAGE_VERSION of the Dockerfile).

@@ -1,10 +1,13 @@
 name: Build REANA Client Tarball
 
 on:
+  pull_request:
+    paths:
+      - 'reana/**'
   push:
     branches: [ main ]
     paths:
-      - 'reana/**'
+      - 'reana/release.env'
   workflow_dispatch:
     inputs:
       reana_version:
@@ -12,13 +15,29 @@ on:
         required: false
         default: ''
 
+permissions:
+  contents: read
+
 jobs:
   build-tarball:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pin.outputs.version }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Read the pinned version
+        id: pin
+        env:
+          INPUT_VERSION: ${{ inputs.reana_version }}
+        run: |
+          version="$INPUT_VERSION"
+          [[ -n "$version" ]] || version="$(sed -n 's/^VERSION=\(.*\)$/\1/p' reana/release.env | head -1)"
+          [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || {
+            echo "::error::no valid version in reana/release.env"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
         run: |
@@ -47,10 +66,25 @@ jobs:
 
           # Make build script executable and run it
           chmod +x ./reana/make_tarball.sh
-          ./reana/make_tarball.sh ${{ github.event.inputs.reana_version }}
+          ./reana/make_tarball.sh ${{ steps.pin.outputs.version }}
 
       - name: Upload tarball artifact
         uses: actions/upload-artifact@v4
         with:
           name: reana-client
           path: reana/reana-client-*.tar.gz
+
+  release:
+    needs: build-tarball
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_release.yaml
+    with:
+      package: reana
+      id: ${{ needs.build-tarball.outputs.version }}
+      artifact: reana-client
+      prefix: reana-client-
+      kind: version

@@ -54,14 +54,27 @@ The deployed layout is:
 
 ## Deploy
 
+Git controls what goes to CVMFS. See [`../sync/README.md`](../sync/README.md).
+
+1. Change `SOURCE_REF` in `yuki/release.env` to the Yuki commit. `CELEBI_REF` is the Celebi commit that the release bundles. Open a
+   pull request and merge it.
+2. The merge builds the tarball and creates the GitHub Release
+   `yuki-<first 12 characters of the commit>`.
+3. The publisher node publishes the release under its own label. It does not
+   move `latest`.
+4. To make the release the default, set `LATEST_REF` in `yuki/latest.env` in a
+   second pull request.
+
+To deploy by hand, run `./sync/cvmfs-sync.sh yuki` on the publisher node.
+
+The older method still works. It deploys a GitHub Actions artifact:
+
 ```bash
-TOKEN="$GITHUB_TOKEN" ./utils/yuki-cvmfs-updater.sh --set-latest <ARTIFACT_ID>
+TOKEN="$GITHUB_TOKEN" ./utils/yuki-cvmfs-updater.sh <ARTIFACT_ID>
 ```
 
-The artifact must contain the tarball and its matching `.sha256` file.
-This checksum verifies integrity within the artifact. Use `--force` to
-replace an existing release label and `--set-latest` to move the default
-symlink. Omit `--set-latest` when publishing a release without promoting it.
+Use `--force` to replace an existing release label and `--set-latest` to move
+the default symlink.
 
 ## Use
 

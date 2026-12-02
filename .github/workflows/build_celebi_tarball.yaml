@@ -1,14 +1,31 @@
 name: Build Celebi Tarball
 
+# A push that changes celebi/release.env builds the pinned Celebi commit and
+# publishes a GitHub Release named celebi-<first 12 characters of the SHA>.
+# A pull request builds the tarball to test it. It creates no release.
+# A manual run can build another commit. It also creates a release.
+
 on:
+  pull_request:
+    paths:
+      - 'celebi/**'
+  push:
+    branches: [main]
+    paths:
+      - celebi/release.env
   workflow_dispatch:
     inputs:
       celebi_ref:
-        description: Full Celebi commit SHA to build
-        required: true
+        description: Full Celebi commit SHA to build (empty uses celebi/release.env)
+        required: false
+        default: ''
 
 permissions:
   contents: read
+
+concurrency:
+  group: build-celebi
+  cancel-in-progress: false
 
 jobs:
   build-tarball:
@@ -18,6 +35,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      ref12: ${{ steps.source.outputs.ref12 }}
     steps:
       - name: Install EL9 build tools
         run: |
@@ -28,16 +47,25 @@ jobs:
       - name: Checkout packaging repository
         uses: actions/checkout@v4
 
-      - name: Validate source revision
+      - name: Read the source revision
+        id: source
         env:
-          SOURCE_REF: ${{ inputs.celebi_ref }}
-        run: '[[ "$SOURCE_REF" =~ ^[0-9a-fA-F]{40}$ ]]'
+          INPUT_REF: ${{ inputs.celebi_ref }}
+        run: |
+          ref="$INPUT_REF"
+          if [[ -z "$ref" ]]; then
+            ref="$(sed -n 's/^SOURCE_REF=\([0-9a-fA-F]\{40\}\)$/\1/p' celebi/release.env)"
+          fi
+          [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]] || {
+            echo "::error::no valid 40-character Celebi commit SHA"; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "ref12=${ref:0:12}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Celebi
         uses: actions/checkout@v4
         with:
           repository: CelebiProjects/Celebi
-          ref: ${{ inputs.celebi_ref }}
+          ref: ${{ steps.source.outputs.ref }}
           path: source-celebi
 
       - name: Build tarball
@@ -57,3 +85,18 @@ jobs:
             celebi/celebi-*.tar.gz
             celebi/celebi-*.tar.gz.sha256
           if-no-files-found: error
+
+  release:
+    needs: build-tarball
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_release.yaml
+    with:
+      package: celebi
+      id: ${{ needs.build-tarball.outputs.ref12 }}
+      artifact: celebi
+      prefix: celebi-
+      kind: commit

@@ -1,18 +1,36 @@
 name: Build Rucio JupyterLab Extension Tarball
 
 on:
+  pull_request:
+    paths:
+      - 'rucio-jupyterlab/**'
   push:
     branches: [ main ]
     paths:
-      - 'rucio-jupyterlab/**'
+      - 'rucio-jupyterlab/release.env'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-tarball:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pin.outputs.version }}
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
+
+    - name: Read the pinned version
+      id: pin
+      run: |
+        version=""
+        [[ -n "$version" ]] || version="$(sed -n 's/^VERSION=\(.*\)$/\1/p' rucio-jupyterlab/release.env | head -1)"
+        [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || {
+          echo "::error::no valid version in rucio-jupyterlab/release.env"; exit 1; }
+        echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Install system dependencies
       run: |
@@ -49,3 +67,18 @@ jobs:
       with:
         name: rucio-jupyterlab
         path: rucio-jupyterlab-*.tar.gz
+
+  release:
+    needs: build-tarball
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_release.yaml
+    with:
+      package: rucio-jupyterlab
+      id: ${{ needs.build-tarball.outputs.version }}
+      artifact: rucio-jupyterlab
+      prefix: rucio-jupyterlab-
+      kind: version

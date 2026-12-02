@@ -1,11 +1,16 @@
 name: Build root-mcp Tarball
 
 on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'mcp/root-mcp/release.env'
   workflow_dispatch:
     inputs:
       mcp_version:
-        description: 'root-mcp version to install from PyPI (e.g. 0.3.2)'
-        required: true
+        description: 'root-mcp version to install from PyPI (e.g. 0.3.2). Empty uses mcp/root-mcp/release.env'
+        required: false
+        default: ''
       xrootd:
         description: 'Include the [xrootd] extra'
         required: false
@@ -13,11 +18,27 @@ on:
         type: choice
         options: [ 'false', 'true' ]
 
+permissions:
+  contents: read
+
 jobs:
   build-tarball:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pin.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Read the pinned version
+        id: pin
+        env:
+          INPUT_VERSION: ${{ inputs.mcp_version }}
+        run: |
+          version="$INPUT_VERSION"
+          [[ -n "$version" ]] || version="$(sed -n 's/^VERSION=\(.*\)$/\1/p' mcp/root-mcp/release.env | head -1)"
+          [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || {
+            echo "::error::no valid version in mcp/root-mcp/release.env"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v5
         with:
@@ -25,7 +46,7 @@ jobs:
 
       - name: Build tarball
         run: |
-          VERSION="${{ github.event.inputs.mcp_version }}"
+          VERSION="${{ steps.pin.outputs.version }}"
           EXTRA=""
           [ "${{ github.event.inputs.xrootd }}" = "true" ] && EXTRA="[xrootd]"
 
@@ -42,3 +63,18 @@ jobs:
         with:
           name: root-mcp
           path: root-mcp-*.tar.gz
+
+  release:
+    needs: build-tarball
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_release.yaml
+    with:
+      package: root-mcp
+      id: ${{ needs.build-tarball.outputs.version }}
+      artifact: root-mcp
+      prefix: root-mcp-
+      kind: version
